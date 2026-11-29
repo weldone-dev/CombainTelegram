@@ -107,6 +107,8 @@ export interface NestState {
 /** Old unanswered messages are context, not a transcript: ten is plenty. */
 const MAX_BURST = 10;
 const MAX_BURST_TEXT = 1_000;
+/** Voice notes transcribed per turn; the cache makes repeats free. */
+const MAX_BURST_TRANSCRIPTS = 3;
 
 interface NestContext {
   persona?: Record<string, unknown>;
@@ -257,17 +259,21 @@ function turnsOf(context: NestContext): ConversationTurn[] {
  * turn is dropped in Nest, but its message stays unanswered in the chat, so the
  * next turn has to answer the whole series.
  */
-function burstOf(
+async function burstOf(
+  state: NestState,
   context: NestContext,
   message: Record<string, unknown>,
   text: string,
-): NestBurstEntry[] {
+): Promise<NestBurstEntry[]> {
   const rows = Array.isArray(context.history?.messages)
     ? context.history.messages
     : [];
   const currentId = Number(message.id);
   const hasCurrent = Number.isSafeInteger(currentId) && currentId > 0;
   const series: NestBurstEntry[] = [];
+  // Rows whose content is only a media label: a voice note in the unanswered
+  // series must be heard, not read as "[он прислал голосовое]".
+  const heardRows = new Map<number, Record<string, unknown>>();
   for (const row of rows) {
     if (row.outgoing === true) break;
     const id = Number(row.id);
@@ -275,9 +281,13 @@ function burstOf(
     // A message that arrived after this one is a newer event with its own
     // turn; it must not be answered twice by this series.
     if (hasCurrent && id > currentId) continue;
-    const content = textOf(row.text).trim() || mediaPrefix(row);
+    const explicit = textOf(row.text).trim();
+    const content = explicit || mediaPrefix(row);
     if (!content) continue;
     series.push({ id, text: content.slice(0, MAX_BURST_TEXT) });
+    if (!explicit && TRANSCRIBE_LABELS[mediaKindOf(row)]) {
+      heardRows.set(id, row);
+    }
   }
   series.reverse();
   if (hasCurrent) {
@@ -285,7 +295,19 @@ function burstOf(
       series.push({ id: currentId, text });
     }
   }
-  return series.slice(-MAX_BURST);
+  const burst = series.slice(-MAX_BURST);
+  // Newest first, small budget: a burst of old voice notes must not delay the
+  // turn beyond the transcript timeout. The cache makes repeats free.
+  let left = MAX_BURST_TRANSCRIPTS;
+  for (let index = burst.length - 1; index >= 0 && left > 0; index -= 1) {
+    const entry = burst[index];
+    if (!entry) continue;
+    const row = heardRows.get(entry.id);
+    if (!row) continue;
+    left -= 1;
+    entry.text = (await mediaPrefixFor(state, row)).slice(0, MAX_BURST_TEXT);
+  }
+  return burst;
 }
 
 /** The series as one prompt block, each message labelled with its id. */
@@ -335,7 +357,12 @@ async function decide(
   state: NestState,
   text: string,
   message: Record<string, unknown>,
-): Promise<{ decision: BehaviorDecision; hint: string; burst: NestBurstEntry[] } | null> {
+): Promise<{
+  decision: BehaviorDecision;
+  hint: string;
+  burst: NestBurstEntry[];
+  voiceHints: string[];
+} | null> {
   const params = new URLSearchParams({
     personaId: state.personaId,
     accountId: state.accountId,
@@ -426,7 +453,8 @@ async function decide(
       hormones,
     }),
     hint: presence.hint,
-    burst: burstOf(context, message, text),
+    burst: await burstOf(state, context, message, text),
+    voiceHints: await recentVoiceHints(state, context, config.timezone),
   };
 }
 
@@ -519,8 +547,12 @@ const TRANSCRIBE_LABELS: Record<
 const MAX_TRANSCRIPT_CHARS = 1_000;
 /** Same ceiling as the Nest endpoint: the turn never waits longer than this. */
 const TRANSCRIBE_TIMEOUT_MS = 20_000;
-/** A replay/burst of the same message reuses the transcript for ten minutes. */
-const TRANSCRIPT_TTL_MS = 10 * 60_000;
+/**
+ * A successful transcript never changes, so it is kept for a day; a failed
+ * attempt is retried after ten minutes.
+ */
+const TRANSCRIPT_SUCCESS_TTL_MS = 24 * 60 * 60_000;
+const TRANSCRIPT_FAILURE_TTL_MS = 10 * 60_000;
 
 /** Transcript per `account:chat:message`, `null` meaning "not heard". */
 const transcriptByMessage = new Map<
@@ -541,8 +573,12 @@ async function transcribeMessage(
 ): Promise<string | null> {
   const key = `${state.accountId}:${state.chatId}:${messageId}`;
   const cached = transcriptByMessage.get(key);
-  if (cached && Date.now() - cached.at <= TRANSCRIPT_TTL_MS) {
-    return cached.text;
+  if (cached) {
+    const ttl =
+      cached.text === null
+        ? TRANSCRIPT_FAILURE_TTL_MS
+        : TRANSCRIPT_SUCCESS_TTL_MS;
+    if (Date.now() - cached.at <= ttl) return cached.text;
   }
   let text: string | null = null;
   try {
@@ -598,6 +634,63 @@ async function mediaPrefixFor(
   return text
     ? `[он прислал ${label.withText}: «${text}»]`
     : `[он прислал ${label.failed}]`;
+}
+
+/** Voice notes that can be recalled from the visible history per turn. */
+const VOICE_HINT_MAX = 2;
+const VOICE_HINT_MAX_AGE_MS = 24 * 60 * 60_000;
+
+function formatVoiceWhen(ts: number, timeZone: string | undefined): string {
+  try {
+    return new Intl.DateTimeFormat('ru-RU', {
+      timeZone: timeZone || 'Europe/Moscow',
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(ts));
+  } catch {
+    return new Date(ts).toISOString();
+  }
+}
+
+/**
+ * Transcripts of the last voice notes in the visible history.
+ *
+ * The session history stores what the model saw at the time: a voice note that
+ * arrived before transcription was wired in stays `[он прислал голосовое]`
+ * forever. A later reference to it ("прослушай", "что я сказал") then looks
+ * like silence. These hints put the words back into the current turn.
+ */
+async function recentVoiceHints(
+  state: NestState,
+  context: NestContext,
+  timeZone: string | undefined,
+): Promise<string[]> {
+  const rows = Array.isArray(context.history?.messages)
+    ? context.history.messages
+    : [];
+  const hints: string[] = [];
+  const now = Date.now();
+  for (const row of rows) {
+    if (hints.length >= VOICE_HINT_MAX) break;
+    if (row.outgoing === true) continue;
+    const label = TRANSCRIBE_LABELS[mediaKindOf(row)];
+    if (!label) continue;
+    const id = Number(row.id);
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    const ts = Date.parse(textOf(row.date));
+    if (Number.isFinite(ts) && now - ts > VOICE_HINT_MAX_AGE_MS) continue;
+    const text = await transcribeMessage(state, id);
+    if (!text) continue;
+    const when = Number.isFinite(ts)
+      ? ` от ${formatVoiceWhen(ts, timeZone)}`
+      : '';
+    hints.push(
+      `[internal: его ${label.withText}${when} (id ${id}) расшифровано: «${text}». Это текст, можешь опираться на него, а не просить повторить словами.]`,
+    );
+  }
+  return hints;
 }
 
 function mediaPrefix(message: Record<string, unknown>): string {
@@ -1693,6 +1786,7 @@ export default defineChannel<NestState, { state: NestState }>({
         if (decided) {
           policy = { decision: decided.decision, hint: decided.hint };
           burst = decided.burst;
+          hints.push(...decided.voiceHints);
         }
       } catch {
         // A missing/broken Nest context must not silently swallow the message;

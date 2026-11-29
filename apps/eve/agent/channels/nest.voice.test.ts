@@ -75,7 +75,10 @@ type TranscribeAnswer =
   | { status: number; body: unknown }
   | 'throw';
 
-function installFetch(answer: TranscribeAnswer = { status: 200, body: { text: null } }): FakeNest {
+function installFetch(
+  answer: TranscribeAnswer = { status: 200, body: { text: null } },
+  history: Array<Record<string, unknown>> = [],
+): FakeNest {
   const calls: Call[] = [];
   const fake = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(
@@ -98,7 +101,9 @@ function installFetch(answer: TranscribeAnswer = { status: 200, body: { text: nu
       });
     }
     let data: unknown = { ok: true };
-    if (url.pathname.endsWith('/context')) data = contextBody();
+    if (url.pathname.endsWith('/context')) {
+      data = { ...contextBody(), history: { messages: history } };
+    }
     else if (url.pathname.endsWith('/messages/send')) {
       data = { messageIds: [2000 + calls.length] };
     } else if (url.pathname.endsWith('/stickers')) data = [];
@@ -269,6 +274,105 @@ describe('live channel: voice transcription', () => {
     await inbound(voiceEvent(506, 'voice', 'event-b'));
 
     expect(nest.callsTo('/transcribe').length).toBe(1);
+  });
+
+  test('an unanswered voice note in the burst is transcribed too', async () => {
+    const nest = installFetch(
+      { status: 200, body: { text: 'Здорово, ёпта.' } },
+      [
+        {
+          id: 600,
+          text: '',
+          date: new Date(Date.now() - 60_000).toISOString(),
+          outgoing: false,
+          media: { kind: 'voice', mimeType: 'audio/ogg' },
+        },
+      ],
+    );
+
+    const { from } = await inbound({
+      ...ADDRESS,
+      allowed: true,
+      kind: 'message.new',
+      id: 'event-after-voice',
+      message: {
+        id: 601,
+        text: 'Ау?',
+        date: new Date().toISOString(),
+        outgoing: false,
+        media: null,
+      },
+    });
+
+    const calls = nest.callsTo('/transcribe');
+    expect(calls.length).toBe(1);
+    expect(calls[0]!.body).toMatchObject({ messageId: 600 });
+
+    const action = nest
+      .callsTo('/actions')
+      .map((call) => call.body)
+      .find((body) => body.kind === 'turn');
+    const payload = action?.payload as Record<string, unknown> | undefined;
+    const burst = payload?.burst as Array<{ id: number; text: string }>;
+    expect(burst).toEqual([
+      { id: 600, text: '[он прислал голосовое: «Здорово, ёпта.»]' },
+      { id: 601, text: 'Ау?' },
+    ]);
+    expect(promptOf(nest, from)).not.toContain('[он прислал голосовое]');
+  });
+
+  test('an answered voice note is quoted to the model later', async () => {
+    const now = Date.now();
+    const nest = installFetch(
+      { status: 200, body: { text: 'Здорово, ёпта.' } },
+      [
+        {
+          id: 700,
+          outgoing: true,
+          text: 'ага',
+          date: new Date(now - 30_000).toISOString(),
+        },
+        {
+          id: 699,
+          outgoing: false,
+          text: '',
+          date: new Date(now - 60_000).toISOString(),
+          media: { kind: 'voice', mimeType: 'audio/ogg' },
+        },
+      ],
+    );
+
+    const { from } = await inbound({
+      ...ADDRESS,
+      allowed: true,
+      kind: 'message.new',
+      id: 'event-old-voice',
+      message: {
+        id: 701,
+        text: 'Прослушай!',
+        date: new Date(now).toISOString(),
+        outgoing: false,
+        media: null,
+      },
+    });
+
+    const action = nest
+      .callsTo('/actions')
+      .map((call) => call.body)
+      .find((body) => body.kind === 'turn');
+    const payload = action?.payload as Record<string, unknown> | undefined;
+    // The burst starts after her reply, so the old voice is not in it; the
+    // transcript must come from the history hint instead.
+    expect(payload?.burst).toEqual([{ id: 701, text: 'Прослушай!' }]);
+    expect(payload?.hints).toEqual(
+      expect.arrayContaining([expect.stringContaining('Здорово, ёпта.')]),
+    );
+    expect(
+      nest
+        .callsTo('/transcribe')
+        .some((call) => call.body.messageId === 699),
+    ).toBe(true);
+    expect(promptOf(nest, from)).toContain('Прослушай!');
   });
 
   test('photos keep the old label and never hit /transcribe', async () => {

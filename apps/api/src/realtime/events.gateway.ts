@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import type { OnModuleDestroy } from '@nestjs/common';
+import type { OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import type { OnGatewayConnection, OnGatewayInit } from '@nestjs/websockets';
 import { WebSocketGateway, WebSocketServer } from '@nestjs/websockets';
 import type { Server, Socket } from 'socket.io';
@@ -22,7 +22,11 @@ import { TdUpdatesService } from '../tdlib/td-updates.service.js';
   cors: { origin: true, credentials: true },
 })
 export class EventsGateway
-  implements OnGatewayInit, OnGatewayConnection, OnModuleDestroy
+  implements
+    OnGatewayInit,
+    OnGatewayConnection,
+    OnApplicationBootstrap,
+    OnModuleDestroy
 {
   private readonly logger = new Logger(EventsGateway.name);
 
@@ -44,46 +48,59 @@ export class EventsGateway
     });
   }
 
+  /**
+   * Eve consumes realtime events without a browser, so the update loops must
+   * not depend on the dashboard opening a socket. Starting them here keeps the
+   * bot listening after an API restart; a later WS connect is a no-op.
+   */
+  async onApplicationBootstrap(): Promise<void> {
+    const user = await this.users.get();
+    await this.startUpdates(user.id);
+  }
+
   async handleConnection(client: Socket): Promise<void> {
     const user = await this.users.get();
     await client.join(`user:${user.id}`);
     client.data.userId = user.id;
 
+    await this.startUpdates(user.id);
+    client.emit('ready', { userId: user.id });
+  }
+
+  private async startUpdates(userId: string): Promise<void> {
     try {
-      await this.updates.startForUser(user.id);
+      await this.updates.startForUser(userId);
     } catch (error) {
       this.logger.warn(
-        `Could not start updates for user ${user.id}: ${(error as Error).message}`,
+        `Could not start updates for user ${userId}: ${(error as Error).message}`,
       );
       emitLog({
         level: 'warn',
         source: 'realtime',
         action: 'realtime.updates.start',
-        message: `Could not start updates for user ${user.id}: ${(error as Error).message}`,
+        message: `Could not start updates for user ${userId}: ${(error as Error).message}`,
         status: 'failed',
-        userId: user.id,
+        userId,
         details: { error: (error as Error).message },
       });
     }
 
     try {
-      await this.tdUpdates.startForUser(user.id);
+      await this.tdUpdates.startForUser(userId);
     } catch (error) {
       this.logger.warn(
-        `Could not start TDLib updates for user ${user.id}: ${(error as Error).message}`,
+        `Could not start TDLib updates for user ${userId}: ${(error as Error).message}`,
       );
       emitLog({
         level: 'warn',
         source: 'realtime',
         action: 'realtime.tdlib.start',
-        message: `Could not start TDLib updates for user ${user.id}: ${(error as Error).message}`,
+        message: `Could not start TDLib updates for user ${userId}: ${(error as Error).message}`,
         status: 'failed',
-        userId: user.id,
+        userId,
         details: { error: (error as Error).message },
       });
     }
-
-    client.emit('ready', { userId: user.id });
   }
 
   // Declared explicitly so Nest's lifecycle hooks stay obvious in tests.
