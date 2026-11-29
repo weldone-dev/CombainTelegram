@@ -119,7 +119,7 @@ Typing and read receipts are best-effort in `turn.started`.
   session (`ctx.memo`) and renders persona/speech/boundaries/communication
   docs plus relationship and chat notes. A Nest failure returns a short
   fallback instruction instead of failing the turn.
-- `agent/instructions/memory.ts` renders the ranked memory snapshot
+- `agent/instructions/post-memory.ts` renders the ranked memory snapshot
   (`/internal/eve/memory/retrieve`) as a system block: facts, promises, open
   loops, timeline, attachment, episodes and palace drawers, capped at 3k chars.
 - `agent/lib/model/hygiene.ts` wraps the provider model. It drops

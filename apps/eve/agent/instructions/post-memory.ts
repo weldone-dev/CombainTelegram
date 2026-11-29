@@ -9,6 +9,12 @@ import { stripInternalLines } from '../lib/model/hygiene';
  * Storage and capture stay in `agent/memory/nest.ts`; this resolver renders
  * the ranked Nest snapshot (`/internal/eve/memory/retrieve`) as instructions
  * for the current turn, with a hard character budget.
+ *
+ * The filename is load-bearing: Eve discovers dynamic instructions in
+ * localeCompare order and appends them in that order. `persona.ts` sorts
+ * before `post-memory.ts`, so the hourly persona block stays in the cached
+ * prompt prefix and only this per-turn block changes after it. Renaming either
+ * file changes the cache layout; check a fresh context snapshot afterwards.
  */
 
 type JsonRecord = Record<string, unknown>;

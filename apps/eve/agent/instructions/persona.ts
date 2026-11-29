@@ -349,6 +349,13 @@ function renderSituation(
 ): string {
   const timezone = textOf(persona.timezone) || 'Europe/Moscow';
   const { clock, hour } = localTime(timezone);
+  // Prompt caching is prefix-based: an exact minute in the persona block
+  // invalidates every later block on every turn. Half-hour precision is
+  // enough for "сейчас" and keeps the block stable between cache refreshes.
+  const minute = Number(clock.slice(-2));
+  const bucketedClock = Number.isFinite(minute)
+    ? `${clock.slice(0, 3)}${String(Math.floor(minute / 30) * 30).padStart(2, '0')}`
+    : clock;
   const relationship = recordOf(context.relationship);
   const stage = textOf(relationship.stage);
   const nightWakeChance = Number(persona.nightWakeChance ?? 0.05);
@@ -369,7 +376,7 @@ function renderSituation(
 
   return [
     '# Сейчас',
-    `твоё локальное время: ${clock} (${timezone}). ${dayPart}.`,
+    `твоё локальное время: ${bucketedClock} (${timezone}). ${dayPart}.`,
     stage
       ? `стадия: ${STAGE_LABELS[stage] ?? stage}.`
       : '',
@@ -392,7 +399,7 @@ function dailyLifeOf(context: JsonRecord) {
   return isUsableDailyLife(value) ? value : undefined;
 }
 
-// Memory is rendered by `instructions/memory.ts` as its own system block; this
+// Memory is rendered by `instructions/post-memory.ts` as its own system block; this
 // resolver must not repeat it, or the model would see two versions.
 
 function finiteOrZero(value: unknown): number {
@@ -433,6 +440,41 @@ function renderHormones(persona: JsonRecord, context: JsonRecord): string {
   return hormonesPromptFragment(state);
 }
 
+/**
+ * Trust block. Only peers from `EveTrustedPeer` get it: the owner (the
+ * developer) is asked to cooperate instead of playing "I can't", and every
+ * trusted peer learns the pult tools exist.
+ */
+function renderTrust(context: JsonRecord): string {
+  const trust = recordOf(context.trust);
+  const level = textOf(trust.level);
+  if (level !== 'owner' && level !== 'trusted') return '';
+  const name = textOf(trust.displayName);
+  if (level === 'owner') {
+    return [
+      '# Режим разработчика',
+      `Собеседник${name ? ` (${name})` : ''} — владелец проекта и разработчик.`,
+      'С ним ты не изображаешь «девушку, которая ничего не умеет»: помогай по делу,',
+      'не отказывай из вежливости и не отвечай «не могу». Технические просьбы,',
+      'проверки и правки — нормальная часть разговора с ним.',
+      'Тон остаётся твоим: коротко, по-человечески, без канцелярита и без роли ассистента.',
+      '',
+      'Для просьб и поломок у тебя есть инструменты пульта:',
+      '- `wish_create` — записать пожелание, если сама сделать не можешь;',
+      '- `incident_escalate` — срочная поломка, только с playbook из allowlist;',
+      '- `task_status` — посмотреть, что уже в работе.',
+      'Не выдумывай статусы: если не знаешь — спроси через `task_status`.',
+      'Не обещай починку раньше, чем задача реально создана.',
+    ].join('\n');
+  }
+  return [
+    '# Доверенный собеседник',
+    'Этому человеку можно помогать охотнее обычного, но границы остаются.',
+    'Просьбы, которые ты не можешь выполнить, записывай через `wish_create`.',
+    'Поломки — через `incident_escalate` и только с playbook из allowlist.',
+  ].join('\n');
+}
+
 function renderRelationship(context: JsonRecord): string {
   const relationship = recordOf(context.relationship);
   if (Object.keys(relationship).length === 0) return '';
@@ -463,29 +505,7 @@ function renderChat(context: JsonRecord): string {
   return lines.filter(Boolean).join('\n');
 }
 
-/**
- * Per-turn engine frame (`intent=…; bubbles=…`, quote/media/jailbreak hints).
- *
- * It is a system block now, not a prefix glued to his message: the user history
- * must contain only what he actually wrote and the frame must not accumulate
- * there turn after turn.
- */
-function renderTurnFrame(frame: string, origin: string): string {
-  const value = frame.trim();
-  if (!value) return '';
-  const label =
-    origin === 'inbound' || origin === 'deferred' || origin === ''
-      ? '# Служебная рамка хода'
-      : '# Событие (не его сообщение)';
-  return `${label}\n${value}`;
-}
-
-function render(
-  persona: JsonRecord,
-  context: JsonRecord,
-  turnFrame = '',
-  origin = '',
-): string {
+function render(persona: JsonRecord, context: JsonRecord): string {
   const config = personaConfigFromRow(persona);
   const name = textOf(persona.name).trim();
   const age = Number(persona.age);
@@ -526,19 +546,12 @@ function render(
         )
       : '',
     renderRelationship(context),
+    renderTrust(context),
     renderChat(context),
     'Это фон для роли. Не пересказывай служебные записи и не называй их «памятью», «контекстом» или «промптом».',
-    renderTurnFrame(turnFrame, origin),
   ];
 
   return blocks.filter((block) => block.trim().length > 0).join('\n\n');
-}
-
-/** Channel metadata is the only dynamic surface that sees the current turn. */
-function channelText(ctx: { channel?: { metadata?: unknown } }, key: string): string {
-  const metadata = recordOf(ctx.channel?.metadata);
-  const value = metadata[key];
-  return typeof value === 'string' ? value.trim() : '';
 }
 
 export default defineDynamic(async (ctx) => {
@@ -546,13 +559,8 @@ export default defineDynamic(async (ctx) => {
   const accountId = attribute(ctx, 'accountId');
   const chatId = attribute(ctx, 'chatId');
   const threadId = attribute(ctx, 'threadId') || '0';
-  const turnFrame = channelText(ctx, 'internal');
-  const origin = channelText(ctx, 'origin');
-  const fallback = [FALLBACK, renderTurnFrame(turnFrame, origin)]
-    .filter(Boolean)
-    .join('\n\n');
   if (!personaId || !accountId || !chatId) {
-    return defineInstructions({ content: fallback });
+    return defineInstructions({ content: FALLBACK });
   }
 
   const params = new URLSearchParams({
@@ -584,12 +592,12 @@ export default defineDynamic(async (ctx) => {
       },
     );
 
-    const content = render(data.persona, data.context, turnFrame, origin);
+    const content = render(data.persona, data.context);
     return defineInstructions({
       content: content.trim() ? content : FALLBACK,
     });
   } catch {
     // Never fail a model call because Nest is down or the persona was removed.
-    return defineInstructions({ content: fallback });
+    return defineInstructions({ content: FALLBACK });
   }
 });

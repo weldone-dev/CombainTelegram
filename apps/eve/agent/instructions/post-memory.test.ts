@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { renderMemory } from './memory';
+import { renderMemory } from './post-memory';
 
 describe('memory system block', () => {
   test('renders palace halls, promises, timeline and episodes without duplicate labels', () => {

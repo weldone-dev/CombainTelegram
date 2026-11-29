@@ -65,7 +65,7 @@ function contentOf(message: unknown): string {
   return '';
 }
 
-// Recall lives in `agent/instructions/memory.ts`: Eve memory messages are
+// Recall lives in `agent/instructions/post-memory.ts`: Eve memory messages are
 // always user-role, and a memory snapshot must be a system block. This slot
 // keeps only capture, so its store and tools stay unchanged.
 
